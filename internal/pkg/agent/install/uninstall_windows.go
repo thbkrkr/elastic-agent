@@ -17,6 +17,46 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+// fileRenameInfo mirrors FILE_RENAME_INFO from the Win32 API.
+// On 64-bit Windows the layout is:
+//
+//	Flags[4] (ReplaceIfExists/Flags union) + implicit pad[4] +
+//	RootDirectory[8] + FileNameLength[4] + FileName[n*2]
+//
+// The Go compiler inserts 4 bytes of implicit padding between Flags (uint32)
+// and RootDirectory (uintptr) to satisfy pointer alignment, matching the
+// Windows layout exactly on 64-bit.
+type fileRenameInfo struct {
+	Flags          uint32    // 0 = don't replace if destination exists
+	RootDirectory  uintptr   // NULL = rename within the same file (stream rename)
+	FileNameLength uint32    // length of FileName in bytes (no null terminator)
+	FileName       [7]uint16 // ":delete" in UTF-16LE (7 code units)
+}
+
+// fileDispositionInfo mirrors FILE_DISPOSITION_INFO from the Win32 API.
+type fileDispositionInfo struct {
+	DeleteFile uint8 // BOOLEAN: 1 = mark file for deletion on close
+}
+
+const (
+	// fileRenameInfoClass is the FILE_INFO_BY_HANDLE_CLASS value for FILE_RENAME_INFO.
+	fileRenameInfoClass = 3
+
+	// fileDispositionInfoClass is the FILE_INFO_BY_HANDLE_CLASS value for
+	// FILE_DISPOSITION_INFO. This uses the old FileDispositionInformation code
+	// path, which does NOT perform the FILE_DISPOSITION_FORCE_IMAGE_SECTION_CHECK
+	// that Go 1.25's os.RemoveAll triggers via FileDispositionInformationEx
+	// (class 64). Using class 4 allows marking running executables for deletion.
+	fileDispositionInfoClass = 4
+
+	// adsStreamName is the NTFS alternate data stream name we rename the primary
+	// data stream to before marking the file for deletion. Renaming the stream
+	// severs the link between the directory entry and the running image content.
+	adsStreamName = ":delete"
+)
+
+var setFileInformationByHandle = windows.NewLazySystemDLL("kernel32.dll").NewProc("SetFileInformationByHandle")
+
 func isBlockingOnExe(err error) bool {
 	if err == nil {
 		return false
@@ -39,36 +79,110 @@ func isRetryableError(err error) bool {
 	return errno == syscall.ERROR_ACCESS_DENIED || errno == windows.ERROR_SHARING_VIOLATION
 }
 
+// removeBlockingExe is called by RemovePath when os.RemoveAll is blocked by a
+// running executable. It applies the "ADS trick" to delete the blocking file.
 func removeBlockingExe(blockingErr error) error {
-	path, _ := getPathFromError(blockingErr)
-	if path == "" {
-		return nil
+	blockedPath, _ := getPathFromError(blockingErr)
+	if blockedPath == "" {
+		return fmt.Errorf("could not determine blocked path from error: %w", blockingErr)
 	}
 
-	// open handle for delete only
-	h, err := openDeleteHandle(path)
-	if err != nil {
-		return fmt.Errorf("failed to open handle for %q: %w", path, err)
+	if err := deleteRunningExe(blockedPath); err != nil {
+		return fmt.Errorf("failed to delete running executable %q: %w", blockedPath, err)
 	}
+	return nil
+}
 
-	// rename handle
-	err = renameHandle(h)
-	_ = windows.CloseHandle(h)
+// deleteRunningExe applies the "ADS trick" to delete a running executable
+// without requiring a reboot:
+//
+//  1. Open the file with DELETE access. The Windows image loader opens
+//     executables with FILE_SHARE_DELETE, so this succeeds even while the
+//     process is running.
+//  2. Rename the primary data stream from "" to ":delete" (an alternate data
+//     stream) via SetFileInformationByHandle with FileRenameInfo (class 3).
+//     This severs the directory entry from the exe content and prevents new
+//     readers from accessing the image.
+//  3. Mark the file for deletion via SetFileInformationByHandle with
+//     FileDispositionInfo (class 4). Class 4 uses the old
+//     FileDispositionInformation code path, which does NOT check for image
+//     section mappings. Class 64 (FileDispositionInformationEx), used by
+//     os.RemoveAll in Go 1.25+, DOES check and fails with ERROR_ACCESS_DENIED.
+//  4. Close the handle. Since the loader closes its file handle after creating
+//     the image section object, closing ours removes the last file handle and
+//     the directory entry is removed immediately.
+func deleteRunningExe(path string) error {
+	handle, err := openWithDeleteAccess(path)
 	if err != nil {
-		return fmt.Errorf("failed to rename handle for %q: %w", path, err)
+		return fmt.Errorf("open with DELETE access: %w", err)
 	}
+	defer windows.CloseHandle(handle) //nolint:errcheck // best-effort close; file deletion takes effect regardless
 
-	// re-open handle
-	h, err = openDeleteHandle(path)
-	if err != nil {
-		return fmt.Errorf("failed to open handle after rename for %q: %w", path, err)
+	if err := renameToADS(handle); err != nil {
+		return fmt.Errorf("rename to ADS: %w", err)
 	}
+	if err := markDeleteOnClose(handle); err != nil {
+		return fmt.Errorf("mark delete-on-close: %w", err)
+	}
+	return nil
+}
 
-	// dispose of the handle
-	err = disposeHandle(h)
-	_ = windows.CloseHandle(h)
+func openWithDeleteAccess(path string) (windows.Handle, error) {
+	pathPtr, err := windows.UTF16PtrFromString(path)
 	if err != nil {
-		return fmt.Errorf("failed to dispose handle for %q: %w", path, err)
+		return windows.InvalidHandle, err
+	}
+	handle, err := windows.CreateFile(
+		pathPtr,
+		windows.DELETE,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil,
+		windows.OPEN_EXISTING,
+		0,
+		0,
+	)
+	if err != nil {
+		return windows.InvalidHandle, err
+	}
+	return handle, nil
+}
+
+func renameToADS(handle windows.Handle) error {
+	name, err := windows.UTF16FromString(adsStreamName)
+	if err != nil {
+		return err
+	}
+	// UTF16FromString appends a null terminator; strip it for FileNameLength.
+	nameSlice := name[:len(name)-1]
+	info := fileRenameInfo{
+		Flags:          0,
+		RootDirectory:  0,
+		FileNameLength: uint32(len(nameSlice) * 2),
+	}
+	copy(info.FileName[:], nameSlice)
+
+	r1, _, e := setFileInformationByHandle.Call(
+		uintptr(handle),
+		uintptr(fileRenameInfoClass),
+		uintptr(unsafe.Pointer(&info)),
+		uintptr(unsafe.Sizeof(info)),
+	)
+	if r1 == 0 {
+		return e
+	}
+	return nil
+}
+
+func markDeleteOnClose(handle windows.Handle) error {
+	info := fileDispositionInfo{DeleteFile: 1}
+	r1, _, e := setFileInformationByHandle.Call(
+		uintptr(handle),
+		uintptr(fileDispositionInfoClass),
+		uintptr(unsafe.Pointer(&info)),
+		uintptr(unsafe.Sizeof(info)),
+	)
+	if r1 == 0 {
+		return e
 	}
 	return nil
 }
@@ -82,86 +196,6 @@ func getPathFromError(blockingErr error) (string, syscall.Errno) {
 		}
 	}
 	return "", 0
-}
-
-func openDeleteHandle(path string) (windows.Handle, error) {
-	wPath, err := windows.UTF16PtrFromString(path)
-	if err != nil {
-		return 0, err
-	}
-	handle, err := windows.CreateFile(
-		wPath,
-		windows.DELETE,
-		0,
-		nil,
-		windows.OPEN_EXISTING,
-		windows.FILE_ATTRIBUTE_NORMAL,
-		0,
-	)
-	if err != nil {
-		return 0, err
-	}
-	return handle, nil
-}
-
-func renameHandle(hHandle windows.Handle) error {
-	wRename, err := windows.UTF16FromString(":agentrm")
-	if err != nil {
-		return err
-	}
-
-	var rename fileRenameInfo
-	lpwStream := &wRename[0]
-	rename.FileNameLength = uint32(unsafe.Sizeof(lpwStream))
-
-	// RtlCopyMemory (https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlcopymemory)
-	//   Return value - None
-	_, _, _ = windows.NewLazyDLL("kernel32.dll").NewProc("RtlCopyMemory").Call(
-		uintptr(unsafe.Pointer(&rename.FileName[0])),
-		uintptr(unsafe.Pointer(lpwStream)),
-		unsafe.Sizeof(lpwStream),
-	)
-
-	err = windows.SetFileInformationByHandle(
-		hHandle,
-		windows.FileRenameInfo,
-		(*byte)(unsafe.Pointer(&rename)),
-		uint32(unsafe.Sizeof(rename)+unsafe.Sizeof(lpwStream)),
-	)
-	if err != nil {
-		return err
-	}
-	return nil
-}
-
-func disposeHandle(hHandle windows.Handle) error {
-	var deleteFile fileDispositionInfo
-	deleteFile.DeleteFile = true
-
-	err := windows.SetFileInformationByHandle(
-		hHandle,
-		windows.FileDispositionInfo,
-		(*byte)(unsafe.Pointer(&deleteFile)),
-		uint32(unsafe.Sizeof(deleteFile)),
-	)
-	if err != nil {
-		return err
-	}
-	return nil
-}
-
-type fileRenameInfo struct {
-	Union struct {
-		ReplaceIfExists bool
-		Flags           uint32
-	}
-	RootDirectory  windows.Handle
-	FileNameLength uint32
-	FileName       [1]uint16
-}
-
-type fileDispositionInfo struct {
-	DeleteFile bool
 }
 
 // killNoneChildProcess provides a way of killing a process that is not started as a child of this process.

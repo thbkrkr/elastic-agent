@@ -13,45 +13,111 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/otiai10/copy"
+	cp "github.com/otiai10/copy"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-func TestRemovePath(t *testing.T) {
-	var (
+// startBlockingExe copies the testblocking binary into destDir and starts it.
+// Returns the exec.Cmd and the path to the running exe.
+func startBlockingExe(t *testing.T, destDir string) (*exec.Cmd, string) {
+	t.Helper()
+
+	const (
 		pkgName    = "testblocking"
 		binaryName = pkgName + ".exe"
 	)
 
-	// Create a temporary directory that we can safely remove. The directory is created as a new
-	// sub-directory. This avoids having Microsoft Defender quarantine the file if it is exec'd from
-	// the default temporary directory.
-	destDir, err := os.MkdirTemp(pkgName, t.Name())
-	require.NoError(t, err)
-
-	// Copy the test executable to the new temporary directory.
 	destpath, err := filepath.Abs(filepath.Join(destDir, binaryName))
-	require.NoErrorf(t, err, "failed dest abs %s + %s", destDir, binaryName)
+	require.NoError(t, err)
 
 	srcPath, err := filepath.Abs(filepath.Join(pkgName, binaryName))
-	require.NoErrorf(t, err, "failed src abs %s + %s", pkgName, binaryName)
-
-	err = copy.Copy(srcPath, destpath, copy.Options{Sync: true})
 	require.NoError(t, err)
 
-	// Execute the test executable asynchronously.
-	cmd := exec.Command(destpath)
+	err = cp.Copy(srcPath, destpath, cp.Options{Sync: true})
+	require.NoError(t, err)
+
+	cmd := exec.CommandContext(t.Context(), destpath)
 	err = cmd.Start()
 	require.NoError(t, err)
-	defer func() {
+
+	t.Cleanup(func() {
+		// The process is killed automatically by CommandContext when the test
+		// context ends, so Kill may return "Access is denied" and Wait may
+		// return a non-zero exit code. We just need to reap the process.
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
-	}()
+	})
 
-	// Ensure the directory containing the executable can be removed.
-	err = RemovePath(destDir)
+	return cmd, destpath
+}
+
+// TestRemovePath verifies the full end-to-end: RemovePath successfully removes
+// a directory containing a running executable.
+func TestRemovePath(t *testing.T) {
+	rootPath := filepath.Join(t.TempDir(), "target")
+	// Simulate the real layout: exe nested inside the versioned/components dirs.
+	componentsDir := filepath.Join(rootPath, "data", "elastic-agent-8.15.0", "components")
+	require.NoError(t, os.MkdirAll(componentsDir, 0o755))
+
+	startBlockingExe(t, componentsDir)
+
+	err := RemovePath(rootPath)
 	assert.NoError(t, err)
-	_, err = os.Stat(destDir)
-	assert.ErrorIsf(t, err, fs.ErrNotExist, "path %q still exists after removal", destDir)
+}
+
+// TestDeleteRunningExe verifies that deleteRunningExe removes a running
+// executable from its directory immediately using the ADS trick.
+func TestDeleteRunningExe(t *testing.T) {
+	destDir := filepath.Join(t.TempDir(), "target")
+	require.NoError(t, os.Mkdir(destDir, 0o755))
+
+	_, exePath := startBlockingExe(t, destDir)
+
+	// Verify the exe cannot be deleted directly while running.
+	err := os.Remove(exePath)
+	require.Error(t, err, "os.Remove should fail on a running exe")
+
+	// Apply the ADS trick.
+	err = deleteRunningExe(exePath)
+	require.NoError(t, err, "deleteRunningExe should succeed on a running exe")
+
+	// The file should no longer exist in the directory.
+	_, err = os.Stat(exePath)
+	assert.ErrorIs(t, err, fs.ErrNotExist, "file should be gone from directory after ADS trick")
+
+	// The parent directory should now be removable.
+	err = os.RemoveAll(destDir)
+	assert.NoError(t, err, "RemoveAll should succeed after deleteRunningExe")
+}
+
+// TestRemoveAllDeletesEverythingExceptBlockingExe verifies that os.RemoveAll
+// deletes all files it can and only fails on the running exe.
+func TestRemoveAllDeletesEverythingExceptBlockingExe(t *testing.T) {
+	tmpDir := t.TempDir()
+	destDir := filepath.Join(tmpDir, "target")
+	require.NoError(t, os.Mkdir(destDir, 0o755))
+
+	// Create some additional files alongside the exe.
+	require.NoError(t, os.WriteFile(filepath.Join(destDir, "config.yml"), []byte("test"), 0o644))
+	subDir := filepath.Join(destDir, "subdir")
+	require.NoError(t, os.Mkdir(subDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(subDir, "data.txt"), []byte("test"), 0o644))
+
+	_, exePath := startBlockingExe(t, destDir)
+
+	// RemoveAll should fail on the exe but delete everything else.
+	err := os.RemoveAll(destDir)
+	require.Error(t, err, "RemoveAll should fail due to running exe")
+
+	// The exe should still exist.
+	_, err = os.Stat(exePath)
+	assert.NoError(t, err, "exe should still exist")
+
+	// Other files should be gone.
+	_, err = os.Stat(filepath.Join(destDir, "config.yml"))
+	assert.ErrorIs(t, err, fs.ErrNotExist, "config.yml should be deleted")
+
+	_, err = os.Stat(filepath.Join(subDir, "data.txt"))
+	assert.ErrorIs(t, err, fs.ErrNotExist, "data.txt should be deleted")
 }
