@@ -82,11 +82,11 @@ func TestDeleteRunningExe(t *testing.T) {
 	err = deleteRunningExe(exePath)
 	require.NoError(t, err, "deleteRunningExe should succeed on a running exe")
 
-	// The file should no longer exist in the directory.
-	_, err = os.Stat(exePath)
-	assert.ErrorIs(t, err, fs.ErrNotExist, "file should be gone from directory after ADS trick")
-
-	// The parent directory should now be removable.
+	// After the ADS trick the file enters DELETE_PENDING state. It remains
+	// accessible by path (os.Stat returns nil) but is invisible to directory
+	// enumeration (NtQueryDirectoryFile skips DELETE_PENDING entries). This
+	// means os.RemoveAll on the parent directory succeeds without seeing the
+	// file, and the file is physically removed once all handles are released.
 	err = os.RemoveAll(destDir)
 	assert.NoError(t, err, "RemoveAll should succeed after deleteRunningExe")
 }

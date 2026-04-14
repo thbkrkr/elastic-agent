@@ -57,6 +57,10 @@ const (
 
 var setFileInformationByHandle = windows.NewLazySystemDLL("kernel32.dll").NewProc("SetFileInformationByHandle")
 
+// isBlockingOnExe reports whether err is an ERROR_ACCESS_DENIED failure caused
+// by a running executable preventing deletion. This is the specific error
+// Windows returns when os.RemoveAll encounters a file that is mapped as an
+// image section (i.e. a running .exe).
 func isBlockingOnExe(err error) bool {
 	if err == nil {
 		return false
@@ -68,6 +72,10 @@ func isBlockingOnExe(err error) bool {
 	return errno == syscall.ERROR_ACCESS_DENIED
 }
 
+// isRetryableError reports whether err is a transient Windows error that may
+// resolve if the operation is retried. Both ERROR_ACCESS_DENIED (running exe)
+// and ERROR_SHARING_VIOLATION (file held open by another process) are
+// considered retryable.
 func isRetryableError(err error) bool {
 	if err == nil {
 		return false
@@ -127,6 +135,9 @@ func deleteRunningExe(path string) error {
 	return nil
 }
 
+// openWithDeleteAccess opens the file at path with DELETE access and full
+// share flags. The Windows image loader opens executables with
+// FILE_SHARE_DELETE, so this succeeds even while the process is running.
 func openWithDeleteAccess(path string) (windows.Handle, error) {
 	pathPtr, err := windows.UTF16PtrFromString(path)
 	if err != nil {
@@ -147,6 +158,10 @@ func openWithDeleteAccess(path string) (windows.Handle, error) {
 	return handle, nil
 }
 
+// renameToADS renames the primary data stream of the open file to the
+// adsStreamName alternate data stream via SetFileInformationByHandle with
+// FileRenameInfo (class 3). This severs the directory entry from the running
+// image content so that new readers cannot access the executable by name.
 func renameToADS(handle windows.Handle) error {
 	name, err := windows.UTF16FromString(adsStreamName)
 	if err != nil {
@@ -157,7 +172,7 @@ func renameToADS(handle windows.Handle) error {
 	info := fileRenameInfo{
 		Flags:          0,
 		RootDirectory:  0,
-		FileNameLength: uint32(len(nameSlice) * 2),
+		FileNameLength: uint32(len(nameSlice) * 2), //nolint:gosec // this is 2x the length of a constant string
 	}
 	copy(info.FileName[:], nameSlice)
 
@@ -165,7 +180,7 @@ func renameToADS(handle windows.Handle) error {
 		uintptr(handle),
 		uintptr(fileRenameInfoClass),
 		uintptr(unsafe.Pointer(&info)),
-		uintptr(unsafe.Sizeof(info)),
+		unsafe.Sizeof(info),
 	)
 	if r1 == 0 {
 		return e
@@ -173,13 +188,18 @@ func renameToADS(handle windows.Handle) error {
 	return nil
 }
 
+// markDeleteOnClose marks the open file handle for deletion when the last
+// handle is closed. It uses FileDispositionInfo (class 4), which takes the old
+// FileDispositionInformation code path and does NOT check for image section
+// mappings. This is safe to use on running executables, unlike class 64
+// (FileDispositionInformationEx) used by os.RemoveAll in Go 1.25+.
 func markDeleteOnClose(handle windows.Handle) error {
 	info := fileDispositionInfo{DeleteFile: 1}
 	r1, _, e := setFileInformationByHandle.Call(
 		uintptr(handle),
 		uintptr(fileDispositionInfoClass),
 		uintptr(unsafe.Pointer(&info)),
-		uintptr(unsafe.Sizeof(info)),
+		unsafe.Sizeof(info),
 	)
 	if r1 == 0 {
 		return e
@@ -187,6 +207,9 @@ func markDeleteOnClose(handle windows.Handle) error {
 	return nil
 }
 
+// getPathFromError extracts the file path and underlying syscall.Errno from a
+// *fs.PathError. Returns empty string and 0 if blockingErr is not a
+// *fs.PathError wrapping a syscall.Errno.
 func getPathFromError(blockingErr error) (string, syscall.Errno) {
 	var perr *fs.PathError
 	if errors.As(blockingErr, &perr) {
